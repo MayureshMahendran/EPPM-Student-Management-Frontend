@@ -1,0 +1,819 @@
+import { jsPDF } from "jspdf";
+import autoTable from "jspdf-autotable";
+import * as XLSX from "xlsx";
+
+/**
+ * Helper to format date nicely
+ */
+export function formatDate(dateString) {
+  if (!dateString) return "—";
+  try {
+    const d = new Date(dateString);
+    if (isNaN(d.getTime())) return dateString;
+    return d.toLocaleDateString("en-US", {
+      year: "numeric",
+      month: "short",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return dateString;
+  }
+}
+
+/**
+ * Export Attendance Report (Multi-session / Course / Class / Session hierarchy)
+ * Supports Date Selection ("All Time" or custom date range)
+ * Supports PDF and Excel exports.
+ */
+export async function exportAttendanceReport({
+  title = "Attendance Report",
+  courseTree = [],
+  selectedSessionIds = [],
+  sessionRecordsMap = {}, // map of sessionId -> [attendance / student records]
+  students = [],
+  isAllTime = true,
+  startDate = "",
+  endDate = "",
+  adminName = "Administrator",
+  formats = { pdf: true, excel: false },
+}) {
+  // Flatten records for all selected sessions
+  const rows = [];
+  let totalPresent = 0;
+  let totalRecords = 0;
+
+  const dateRangeLabel = isAllTime
+    ? "All Time"
+    : `${startDate || "Earliest"} to ${endDate || "Latest"}`;
+
+  // Build a lookup map of course and class by sessionId
+  const sessionMetaMap = {};
+  courseTree.forEach((course) => {
+    (course.classes || []).forEach((cls) => {
+      (cls.sessions || []).forEach((ses) => {
+        sessionMetaMap[ses.sessionId] = {
+          courseName: course.courseName || "General Course",
+          className: cls.className || "General Class",
+          sessionName: ses.sessionName || "Session",
+        };
+      });
+    });
+  });
+
+  selectedSessionIds.forEach((sId) => {
+    const meta = sessionMetaMap[sId] || {
+      courseName: "General Course",
+      className: "Class",
+      sessionName: "Session",
+    };
+
+    let sessionAttendance = sessionRecordsMap[sId] || [];
+
+    // Filter by date range if specified and not all time
+    if (!isAllTime) {
+      if (startDate) {
+        const s = new Date(startDate);
+        s.setHours(0, 0, 0, 0);
+        sessionAttendance = sessionAttendance.filter(
+          (r) => new Date(r.markedAt) >= s,
+        );
+      }
+      if (endDate) {
+        const e = new Date(endDate);
+        e.setHours(23, 59, 59, 999);
+        sessionAttendance = sessionAttendance.filter(
+          (r) => new Date(r.markedAt) <= e,
+        );
+      }
+    }
+
+    if (students && students.length > 0) {
+      // Combine provided students with their attendance status in this session
+      students.forEach((stu) => {
+        const match = sessionAttendance.find(
+          (att) => att.userId === (stu.userId || stu.id),
+        );
+        const isPresent =
+          match &&
+          (match.status === "Present" ||
+            match.status === 1 ||
+            match.status === "present");
+
+        if (isPresent) totalPresent++;
+        totalRecords++;
+
+        rows.push({
+          studentId: stu.studentId || "—",
+          name:
+            `${stu.firstName || ""} ${stu.lastName || ""}`.trim() ||
+            stu.name ||
+            "Student",
+          medRegNo: stu.medRegNo || "—",
+          faculty: stu.faculty || "Medical Sciences",
+          course: meta.courseName,
+          class: meta.className,
+          session: meta.sessionName,
+          status: isPresent ? "Present" : "Not Marked",
+          markedAt: isPresent ? formatDate(match.markedAt) : "—",
+          markedBy: isPresent ? match.markedByName || adminName : "—",
+        });
+      });
+    } else {
+      // If no full student list passed (e.g. 9000+ student enterprise mode), export session attendees directly
+      sessionAttendance.forEach((att) => {
+        const isPresent =
+          att.status === "Present" ||
+          att.status === 1 ||
+          att.status === "present";
+
+        if (isPresent) totalPresent++;
+        totalRecords++;
+
+        rows.push({
+          studentId: att.studentId || "—",
+          name:
+            `${att.firstName || ""} ${att.lastName || ""}`.trim() || "Student",
+          medRegNo: att.medRegNo || "—",
+          faculty: att.faculty || "Medical Sciences",
+          course: meta.courseName,
+          class: meta.className,
+          session: meta.sessionName,
+          status: isPresent ? "Present" : "Not Marked",
+          markedAt: isPresent ? formatDate(att.markedAt) : "—",
+          markedBy: isPresent ? att.markedByName || adminName : "—",
+        });
+      });
+    }
+  });
+
+  const attendanceRate =
+    totalRecords > 0 ? ((totalPresent / totalRecords) * 100).toFixed(1) : "0.0";
+
+  const generatedDateStr = new Date().toLocaleString();
+
+  // 1. Export Excel if selected
+  if (formats.excel) {
+    const excelData = [
+      [`ERPM MEDICAL FACULTY - ${title.toUpperCase()}`],
+      ["Reporting Period:", dateRangeLabel],
+      ["Generated At:", generatedDateStr],
+      ["Generated By:", adminName],
+      ["Total Sessions:", selectedSessionIds.length],
+      ["Total Records:", totalRecords],
+      ["Total Present:", totalPresent],
+      ["Attendance Rate:", `${attendanceRate}%`],
+      [], // blank line
+      [
+        "Student ID",
+        "Student Name",
+        "Medical Reg No",
+        "Faculty / Specialty",
+        "Course Name",
+        "Class Name",
+        "Session Name",
+        "Attendance Status",
+        "Marked Time",
+        "Marked By",
+      ],
+      ...rows.map((r) => [
+        r.studentId,
+        r.name,
+        r.medRegNo,
+        r.faculty,
+        r.course,
+        r.class,
+        r.session,
+        r.status,
+        r.markedAt,
+        r.markedBy,
+      ]),
+    ];
+
+    const ws = XLSX.utils.aoa_to_sheet(excelData);
+
+    // Set column widths
+    ws["!cols"] = [
+      { wch: 16 }, // Student ID
+      { wch: 25 }, // Name
+      { wch: 16 }, // Med Reg
+      { wch: 22 }, // Faculty
+      { wch: 22 }, // Course
+      { wch: 20 }, // Class
+      { wch: 20 }, // Session
+      { wch: 16 }, // Status
+      { wch: 20 }, // Marked Time
+      { wch: 20 }, // Marked By
+    ];
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Attendance Report");
+    const dateFileSlug = new Date().toISOString().slice(0, 10);
+    XLSX.writeFile(wb, `ERPM_Attendance_Report_${dateFileSlug}.xlsx`);
+  }
+
+  // 2. Export PDF if selected
+  if (formats.pdf) {
+    const doc = new jsPDF({
+      orientation: "landscape",
+      unit: "mm",
+      format: "a4",
+    });
+
+    const pageWidth = doc.internal.pageSize.getWidth();
+
+    // Document Header Banner
+    doc.setFillColor(30, 41, 59); // slate-800
+    doc.rect(0, 0, pageWidth, 24, "F");
+
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(13);
+    doc.setTextColor(255, 255, 255);
+    doc.text(`ERPM MEDICAL FACULTY - ${title.toUpperCase()}`, 14, 11);
+
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8.5);
+    doc.setTextColor(203, 213, 225); // slate-300
+    doc.text(
+      `Period: ${dateRangeLabel} | Generated: ${generatedDateStr} | Sessions: ${selectedSessionIds.length}`,
+      14,
+      18,
+    );
+
+    // Summary KPI boxes
+    const kpiY = 28;
+    doc.setDrawColor(226, 232, 240); // slate-200
+    doc.setFillColor(248, 250, 252); // slate-50
+    doc.roundedRect(14, kpiY, 60, 14, 2, 2, "FD");
+    doc.roundedRect(78, kpiY, 60, 14, 2, 2, "FD");
+    doc.roundedRect(142, kpiY, 60, 14, 2, 2, "FD");
+    doc.roundedRect(206, kpiY, 60, 14, 2, 2, "FD");
+
+    doc.setFontSize(8);
+    doc.setTextColor(100, 116, 139); // slate-500
+    doc.text("TOTAL RECORDS", 18, kpiY + 5);
+    doc.text("TOTAL PRESENT", 82, kpiY + 5);
+    doc.text("NOT MARKED / ABSENT", 146, kpiY + 5);
+    doc.text("ATTENDANCE RATE", 210, kpiY + 5);
+
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(11);
+    doc.setTextColor(15, 23, 42); // slate-900
+    doc.text(`${totalRecords}`, 18, kpiY + 11);
+    doc.setTextColor(16, 185, 129); // emerald-500
+    doc.text(`${totalPresent}`, 82, kpiY + 11);
+    doc.setTextColor(239, 68, 68); // rose-500
+    doc.text(`${totalRecords - totalPresent}`, 146, kpiY + 11);
+    doc.setTextColor(79, 70, 229); // indigo-600
+    doc.text(`${attendanceRate}%`, 210, kpiY + 11);
+
+    // Attendance Table
+    const tableHeaders = [
+      [
+        "#",
+        "Student ID",
+        "Student Name",
+        "Med Reg No",
+        "Course",
+        "Class",
+        "Session",
+        "Status",
+        "Marked Time",
+        "Marked By",
+      ],
+    ];
+
+    const tableData = rows.map((r, idx) => [
+      idx + 1,
+      r.studentId,
+      r.name,
+      r.medRegNo,
+      r.course,
+      r.class,
+      r.session,
+      r.status,
+      r.markedAt,
+      r.markedBy,
+    ]);
+
+    autoTable(doc, {
+      head: tableHeaders,
+      body: tableData,
+      startY: 47,
+      theme: "grid",
+      headStyles: {
+        fillColor: [79, 70, 229], // indigo-600
+        textColor: 255,
+        fontSize: 8,
+        fontStyle: "bold",
+        halign: "left",
+      },
+      bodyStyles: {
+        fontSize: 7.5,
+        textColor: [30, 41, 59],
+        lineColor: [226, 232, 240],
+      },
+      alternateRowStyles: {
+        fillColor: [248, 250, 252],
+      },
+      columnStyles: {
+        0: { cellWidth: 8 },
+        1: { cellWidth: 22 },
+        2: { cellWidth: 38 },
+        3: { cellWidth: 24 },
+        4: { cellWidth: 32 },
+        5: { cellWidth: 28 },
+        6: { cellWidth: 28 },
+        7: { cellWidth: 24 },
+        8: { cellWidth: 32 },
+        9: { cellWidth: 28 },
+      },
+      didParseCell: (data) => {
+        if (data.section === "body" && data.column.index === 7) {
+          if (data.cell.raw === "Present") {
+            data.cell.styles.textColor = [16, 185, 129];
+            data.cell.styles.fontStyle = "bold";
+          } else {
+            data.cell.styles.textColor = [148, 163, 184];
+          }
+        }
+      },
+      margin: { top: 47, right: 14, bottom: 15, left: 14 },
+      didDrawPage: (data) => {
+        // Footer page numbering
+        const pageCount = doc.internal.getNumberOfPages();
+        doc.setFontSize(8);
+        doc.setTextColor(148, 163, 184);
+        doc.text(
+          `Page ${data.pageNumber} of ${pageCount}`,
+          pageWidth - 25,
+          doc.internal.pageSize.getHeight() - 8,
+        );
+        doc.text(
+          "ERPM Medical Education Portal - Confidential Attendance Document",
+          14,
+          doc.internal.pageSize.getHeight() - 8,
+        );
+      },
+    });
+
+    const dateFileSlug = new Date().toISOString().slice(0, 10);
+    doc.save(`ERPM_Attendance_Report_${dateFileSlug}.pdf`);
+  }
+}
+
+/**
+ * Export Student-wise Attendance Report
+ * Supports Date Selection ("All Time" or custom date range)
+ * Supports PDF and Excel exports.
+ */
+export async function exportStudentWiseReport({
+  student,
+  courseTree = [],
+  attendanceRecords = [], // AttendanceDto[] from GET /api/Attendance?userId=...
+  isAllTime = true,
+  startDate = "",
+  endDate = "",
+  adminName = "Administrator",
+  formats = { pdf: true, excel: false },
+}) {
+  const studentName =
+    `${student.firstName || ""} ${student.lastName || ""}`.trim() ||
+    student.name ||
+    "Student";
+  const studentId = student.studentId || "—";
+  const medRegNo = student.medRegNo || "—";
+  const faculty = student.faculty || "Medical Sciences";
+  const email = student.email || "—";
+
+  // Filter records by date range if not all time
+  let filteredRecords = [...attendanceRecords];
+  if (!isAllTime) {
+    if (startDate) {
+      const s = new Date(startDate);
+      s.setHours(0, 0, 0, 0);
+      filteredRecords = filteredRecords.filter(
+        (r) => new Date(r.markedAt) >= s,
+      );
+    }
+    if (endDate) {
+      const e = new Date(endDate);
+      e.setHours(23, 59, 59, 999);
+      filteredRecords = filteredRecords.filter(
+        (r) => new Date(r.markedAt) <= e,
+      );
+    }
+  }
+
+  // Build lookup map for course and class by sessionId
+  const sessionMetaMap = {};
+  courseTree.forEach((course) => {
+    (course.classes || []).forEach((cls) => {
+      (cls.sessions || []).forEach((ses) => {
+        sessionMetaMap[ses.sessionId] = {
+          courseName: course.courseName || "General Course",
+          className: cls.className || "Class",
+          sessionName: ses.sessionName || "Session",
+        };
+      });
+    });
+  });
+
+  const totalSessions = filteredRecords.length;
+  const presentCount = filteredRecords.filter(
+    (r) => r.status === "Present" || r.status === 1 || r.status === "present",
+  ).length;
+  const attendanceRate =
+    totalSessions > 0
+      ? ((presentCount / totalSessions) * 100).toFixed(1)
+      : "0.0";
+
+  const dateRangeLabel = isAllTime
+    ? "All Time"
+    : `${startDate || "Earliest"} to ${endDate || "Latest"}`;
+
+  const generatedDateStr = new Date().toLocaleString();
+
+  // 1. Export Excel if selected
+  if (formats.excel) {
+    const excelData = [
+      ["ERPM MEDICAL FACULTY - STUDENT-WISE ATTENDANCE REPORT"],
+      ["Student Name:", studentName],
+      ["Student ID:", studentId],
+      ["Medical Reg No:", medRegNo],
+      ["Faculty / Specialty:", faculty],
+      ["Email Address:", email],
+      ["Reporting Period:", dateRangeLabel],
+      ["Generated At:", generatedDateStr],
+      ["Total Sessions:", totalSessions],
+      ["Present Count:", presentCount],
+      ["Attendance Rate:", `${attendanceRate}%`],
+      [], // blank line
+      [
+        "#",
+        "Session Name",
+        "Class Name",
+        "Course Name",
+        "Status",
+        "Marked Time",
+        "Marked By",
+      ],
+      ...filteredRecords.map((r, idx) => {
+        const meta = sessionMetaMap[r.sessionId] || {
+          courseName: "—",
+          className: "—",
+          sessionName: r.sessionName || "Session",
+        };
+        const isPresent =
+          r.status === "Present" || r.status === 1 || r.status === "present";
+        return [
+          idx + 1,
+          meta.sessionName,
+          meta.className,
+          meta.courseName,
+          isPresent ? "Present" : "Not Marked",
+          formatDate(r.markedAt),
+          r.markedByName || adminName,
+        ];
+      }),
+    ];
+
+    const ws = XLSX.utils.aoa_to_sheet(excelData);
+    ws["!cols"] = [
+      { wch: 6 },
+      { wch: 25 },
+      { wch: 25 },
+      { wch: 25 },
+      { wch: 16 },
+      { wch: 22 },
+      { wch: 22 },
+    ];
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Student Attendance");
+    const safeStudentName = studentName.replace(/[^a-zA-Z0-9_-]/g, "_");
+    XLSX.writeFile(wb, `Student_Attendance_${safeStudentName}.xlsx`);
+  }
+
+  // 2. Export PDF if selected
+  if (formats.pdf) {
+    const doc = new jsPDF({
+      orientation: "portrait",
+      unit: "mm",
+      format: "a4",
+    });
+
+    const pageWidth = doc.internal.pageSize.getWidth();
+
+    // Top Header Banner
+    doc.setFillColor(30, 41, 59); // slate-800
+    doc.rect(0, 0, pageWidth, 26, "F");
+
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(14);
+    doc.setTextColor(255, 255, 255);
+    doc.text("ERPM MEDICAL FACULTY", 14, 11);
+
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(9);
+    doc.setTextColor(203, 213, 225);
+    doc.text(
+      `Individual Student Attendance Dossier | Period: ${dateRangeLabel}`,
+      14,
+      18,
+    );
+
+    // Student Profile Card
+    const cardY = 32;
+    doc.setDrawColor(226, 232, 240);
+    doc.setFillColor(248, 250, 252);
+    doc.roundedRect(14, cardY, pageWidth - 28, 28, 2, 2, "FD");
+
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(11);
+    doc.setTextColor(15, 23, 42);
+    doc.text(studentName, 18, cardY + 8);
+
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text(`Student ID: ${studentId}`, 18, cardY + 16);
+    doc.text(`Med Reg No: ${medRegNo}`, 18, cardY + 23);
+
+    doc.text(`Faculty: ${faculty}`, 85, cardY + 16);
+    doc.text(`Email: ${email}`, 85, cardY + 23);
+
+    // Mini KPI summary on right of card
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(14);
+    doc.setTextColor(79, 70, 229);
+    doc.text(`${attendanceRate}%`, pageWidth - 45, cardY + 14);
+
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(7.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text(
+      `Attended (${presentCount}/${totalSessions})`,
+      pageWidth - 50,
+      cardY + 22,
+    );
+
+    // Session Table
+    const tableHeaders = [
+      [
+        "#",
+        "Session Name",
+        "Class",
+        "Course",
+        "Status",
+        "Date & Time",
+        "Marked By",
+      ],
+    ];
+
+    const tableData = filteredRecords.map((r, idx) => {
+      const meta = sessionMetaMap[r.sessionId] || {
+        courseName: "—",
+        className: "—",
+        sessionName: r.sessionName || "Session",
+      };
+      const isPresent =
+        r.status === "Present" || r.status === 1 || r.status === "present";
+      return [
+        idx + 1,
+        meta.sessionName,
+        meta.className,
+        meta.courseName,
+        isPresent ? "Present" : "Not Marked",
+        formatDate(r.markedAt),
+        r.markedByName || adminName,
+      ];
+    });
+
+    autoTable(doc, {
+      head: tableHeaders,
+      body: tableData,
+      startY: 65,
+      theme: "grid",
+      headStyles: {
+        fillColor: [79, 70, 229],
+        textColor: 255,
+        fontSize: 8,
+        fontStyle: "bold",
+      },
+      bodyStyles: {
+        fontSize: 7.5,
+        textColor: [30, 41, 59],
+        lineColor: [226, 232, 240],
+      },
+      alternateRowStyles: {
+        fillColor: [248, 250, 252],
+      },
+      didParseCell: (data) => {
+        if (data.section === "body" && data.column.index === 4) {
+          if (data.cell.raw === "Present") {
+            data.cell.styles.textColor = [16, 185, 129];
+            data.cell.styles.fontStyle = "bold";
+          } else {
+            data.cell.styles.textColor = [148, 163, 184];
+          }
+        }
+      },
+      margin: { top: 65, right: 14, bottom: 15, left: 14 },
+      didDrawPage: (data) => {
+        const pageCount = doc.internal.getNumberOfPages();
+        doc.setFontSize(8);
+        doc.setTextColor(148, 163, 184);
+        doc.text(
+          `Page ${data.pageNumber} of ${pageCount}`,
+          pageWidth - 25,
+          doc.internal.pageSize.getHeight() - 8,
+        );
+        doc.text(
+          `ERPM Medical Education Portal | Generated: ${generatedDateStr}`,
+          14,
+          doc.internal.pageSize.getHeight() - 8,
+        );
+      },
+    });
+
+    const safeStudentName = studentName.replace(/[^a-zA-Z0-9_-]/g, "_");
+    doc.save(`Student_Attendance_${safeStudentName}.pdf`);
+  }
+}
+
+/**
+ * Export Historical Attendance Log Report
+ * Exports current log records (filtered by session, status, date range, search)
+ */
+export async function exportHistoryLogReport({
+  records = [],
+  dateRangeLabel = "All Time",
+  sessionFilterName = "All Sessions",
+  adminName = "Administrator",
+  formats = { pdf: true, excel: false },
+}) {
+  const generatedDateStr = new Date().toLocaleString();
+  const total = records.length;
+  const presentCount = records.filter(
+    (r) => r.status === "Present" || r.status === 1 || r.status === "present",
+  ).length;
+  const attendanceRate =
+    total > 0 ? ((presentCount / total) * 100).toFixed(1) : "0.0";
+
+  // 1. Excel Export
+  if (formats.excel) {
+    const excelData = [
+      ["ERPM MEDICAL FACULTY - ATTENDANCE LOG REPORT"],
+      ["Period:", dateRangeLabel],
+      ["Session Filter:", sessionFilterName],
+      ["Generated At:", generatedDateStr],
+      ["Generated By:", adminName],
+      ["Total Records:", total],
+      ["Total Present:", presentCount],
+      ["Attendance Rate:", `${attendanceRate}%`],
+      [],
+      [
+        "#",
+        "Student Name",
+        "Session Name",
+        "Attendance Status",
+        "Marked Time",
+        "Marked By",
+      ],
+      ...records.map((r, idx) => [
+        idx + 1,
+        `${r.firstName || ""} ${r.lastName || ""}`.trim() || "Student",
+        r.sessionName || "Session",
+        r.status === "Present" || r.status === 1 || r.status === "present"
+          ? "Present"
+          : "Absent",
+        formatDate(r.markedAt),
+        r.markedByName || adminName,
+      ]),
+    ];
+
+    const ws = XLSX.utils.aoa_to_sheet(excelData);
+    ws["!cols"] = [
+      { wch: 6 },
+      { wch: 26 },
+      { wch: 26 },
+      { wch: 18 },
+      { wch: 22 },
+      { wch: 22 },
+    ];
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Attendance History");
+    const dateFileSlug = new Date().toISOString().slice(0, 10);
+    XLSX.writeFile(wb, `ERPM_Attendance_History_${dateFileSlug}.xlsx`);
+  }
+
+  // 2. PDF Export
+  if (formats.pdf) {
+    const doc = new jsPDF({
+      orientation: "portrait",
+      unit: "mm",
+      format: "a4",
+    });
+
+    const pageWidth = doc.internal.pageSize.getWidth();
+
+    // Top Header Banner
+    doc.setFillColor(30, 41, 59); // slate-800
+    doc.rect(0, 0, pageWidth, 24, "F");
+
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(13);
+    doc.setTextColor(255, 255, 255);
+    doc.text("ERPM MEDICAL FACULTY - HISTORICAL ATTENDANCE LOG", 14, 11);
+
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8);
+    doc.setTextColor(203, 213, 225);
+    doc.text(
+      `Period: ${dateRangeLabel} | Filter: ${sessionFilterName} | Generated: ${generatedDateStr}`,
+      14,
+      18,
+    );
+
+    // Summary Card
+    const cardY = 28;
+    doc.setDrawColor(226, 232, 240);
+    doc.setFillColor(248, 250, 252);
+    doc.roundedRect(14, cardY, pageWidth - 28, 14, 2, 2, "FD");
+
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8);
+    doc.setTextColor(100, 116, 139);
+    doc.text(`TOTAL LOG RECORDS: ${total}`, 20, cardY + 9);
+    doc.text(`PRESENT: ${presentCount}`, 80, cardY + 9);
+    doc.text(`RATE: ${attendanceRate}%`, 135, cardY + 9);
+
+    const tableHeaders = [
+      ["#", "Student Name", "Session", "Status", "Marked Time", "Marked By"],
+    ];
+
+    const tableData = records.map((r, idx) => [
+      idx + 1,
+      `${r.firstName || ""} ${r.lastName || ""}`.trim() || "Student",
+      r.sessionName || "Session",
+      r.status === "Present" || r.status === 1 || r.status === "present"
+        ? "Present"
+        : "Absent",
+      formatDate(r.markedAt),
+      r.markedByName || adminName,
+    ]);
+
+    autoTable(doc, {
+      head: tableHeaders,
+      body: tableData,
+      startY: 46,
+      theme: "grid",
+      headStyles: {
+        fillColor: [79, 70, 229],
+        textColor: 255,
+        fontSize: 8,
+        fontStyle: "bold",
+      },
+      bodyStyles: {
+        fontSize: 7.5,
+        textColor: [30, 41, 59],
+        lineColor: [226, 232, 240],
+      },
+      alternateRowStyles: {
+        fillColor: [248, 250, 252],
+      },
+      didParseCell: (data) => {
+        if (data.section === "body" && data.column.index === 3) {
+          if (data.cell.raw === "Present") {
+            data.cell.styles.textColor = [16, 185, 129];
+            data.cell.styles.fontStyle = "bold";
+          } else {
+            data.cell.styles.textColor = [148, 163, 184];
+          }
+        }
+      },
+      margin: { top: 46, right: 14, bottom: 15, left: 14 },
+      didDrawPage: (data) => {
+        const pageCount = doc.internal.getNumberOfPages();
+        doc.setFontSize(8);
+        doc.setTextColor(148, 163, 184);
+        doc.text(
+          `Page ${data.pageNumber} of ${pageCount}`,
+          pageWidth - 25,
+          doc.internal.pageSize.getHeight() - 8,
+        );
+        doc.text(
+          "ERPM Medical Education Portal - Confidential Historical Log",
+          14,
+          doc.internal.pageSize.getHeight() - 8,
+        );
+      },
+    });
+
+    const dateFileSlug = new Date().toISOString().slice(0, 10);
+    doc.save(`ERPM_Attendance_History_${dateFileSlug}.pdf`);
+  }
+}
